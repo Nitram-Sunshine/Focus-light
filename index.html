@@ -122,7 +122,7 @@ input[type=text]{width:100%;min-height:48px;font-size:17px;padding:0 14px;border
       <div class="row" style="margin-top:8px"><button class="sm" id="edit">Edit this one</button><button class="sm" id="add">Add new</button></div>
       <form class="ed" id="ed" hidden autocomplete="off">
         <label>Name<input type="text" id="eName" maxlength="30"></label>
-        <label>Steps (optional, one per line)<textarea id="eSteps" placeholder="Get dressed&#10;Eat breakfast&#10;Brush teeth"></textarea></label>
+        <label>Steps (optional, one per line; add a deadline with @, like "Bath @ 7:30 PM")<textarea id="eSteps" placeholder="Bath @ 7:30 PM&#10;Pajamas @ 7:45 PM&#10;Book"></textarea></label>
         <label>Finish by (optional)<input type="time" id="eBy"></label>
         <div class="row"><button class="sm" type="submit">Save</button><button class="sm" type="button" id="eDel">Delete</button><button class="sm" type="button" id="eCancel">Cancel</button></div>
       </form></div>
@@ -173,16 +173,46 @@ input[type=text]{width:100%;min-height:48px;font-size:17px;padding:0 14px;border
 {
 const $=id=>document.getElementById(id);
 const REDS=[1,2,3,5],CHEERS=["Great focus!","Proud of you!","Nice comeback!","Keep going!"];
-let S={red:2,sound:true,cur:0,types:[{name:"Reading time",steps:[],by:""},{name:"Homework",steps:[],by:""},{name:"Getting ready",steps:["Get dressed","Eat breakfast","Brush teeth","Shoes, coat, backpack"],by:"07:40"}]};
+// Built-in session types. L wrote the morning list himself (Dec 13, 2026).
+const PRESETS=[
+  {name:"Morning routine",builtin:true,by:"08:05",steps:[
+    {t:"Wake up without fussing",by:"07:30"},
+    {t:"Pee, flush, wash, brush",by:"07:40"},
+    {t:"Take meds and wash face",by:"07:45"},
+    {t:"Clothes",by:"07:55"},
+    {t:"Breakfast (optional)",by:""},
+    {t:"Pack snack, water, homework folder",by:"08:00"},
+    {t:"Shoes and outerwear",by:"08:05"}]},
+  {name:"Homework",builtin:true,by:"",steps:[]},
+  {name:"Reading time",builtin:true,by:"",steps:[]}
+];
+let S={red:2,sound:true,curName:"Morning routine",types:[]};
 try{Object.assign(S,JSON.parse(localStorage.getItem("focuslight2")||"{}"))}catch(e){}
-if(!Array.isArray(S.types)||!S.types.length)S.types=[{name:"Reading time",steps:[],by:""}];delete S.task;
-if(!(S.cur>=0&&S.cur<S.types.length))S.cur=0;
+const BUILT=["reading time","homework","getting ready","morning routine"];
+S.types=(Array.isArray(S.types)?S.types:[]).filter(t=>t&&t.name&&!BUILT.includes(String(t.name).toLowerCase()))
+  .map(t=>({name:String(t.name).slice(0,30),by:t.by||"",steps:(t.steps||[]).map(x=>typeof x==="string"?{t:x,by:""}:{t:String(x.t||""),by:x.by||""})}));
+delete S.task;delete S.cur;
 const save=()=>{try{localStorage.setItem("focuslight2",JSON.stringify(S))}catch(e){}};
-const T=()=>S.types[S.cur];
+const allTypes=()=>PRESETS.concat(S.types);
+const T=()=>allTypes().find(t=>t.name===S.curName)||allTypes()[0];
+// "HH:MM" is a fixed 24h time; "?H:MM" means am/pm not given: use whichever is nearer now
+function at(by){
+  if(!by)return 0;const amb=by[0]==="?",[h,m]=by.replace("?","").split(":").map(Number);if(isNaN(h)||isNaN(m))return 0;
+  const d=new Date();d.setHours(h,m,0,0);if(!amb)return d.getTime();
+  const d2=new Date(d);d2.setHours(h%12+12);const n=Date.now();return Math.abs(d-n)<=Math.abs(d2-n)?d.getTime():d2.getTime();
+}
+function parseStep(line){
+  const m=line.match(/^(.*?)\s*@\s*(\d{1,2}):(\d{2})\s*([ap])?\.?m?\.?\s*$/i);
+  if(!m)return {t:line.slice(0,40),by:""};
+  let h=+m[1+1],mm=m[3];const ap=(m[4]||"").toLowerCase();
+  let by;if(ap){h=h%12+(ap==="p"?12:0);by=String(h).padStart(2,"0")+":"+mm}else if(h>=13&&h<24)by=String(h).padStart(2,"0")+":"+mm;else by="?"+h+":"+mm;
+  return {t:(m[1]||"Step").slice(0,40),by};
+}
+function showStep(x){if(!x.by)return x.t;if(x.by[0]==="?")return `${x.t} @ ${x.by.slice(1)}`;const [h,m]=x.by.split(":").map(Number);return `${x.t} @ ${h%12||12}:${String(m).padStart(2,"0")} ${h<12?"AM":"PM"}`}
 let mode="display";try{if(location.hash==="#remote"||localStorage.getItem("focuslight-mode")==="remote")mode="remote"}catch(e){if(location.hash==="#remote")mode="remote"}
 
 // session state, owned by the display
-let st={run:false,done:false,t0:0,tEnd:0,segs:[],offAt:0,back:0,name:"",steps:[],si:0,stepAt:[],by:""};
+let st={run:false,done:false,t0:0,tEnd:0,segs:[],offAt:0,back:0,name:"",steps:[],stepBy:[],si:0,stepAt:[],by:""};
 let chimed=false,ac=null,lock=null;
 // remote's copy of the display state
 let rs=null,rRecv=0,rSender=0;
@@ -205,10 +235,16 @@ function render(s,now,red,p){
   if(steps.length&&(s.run||s.done||p==="d")){sw.textContent=s.done?`All ${steps.length} steps done!`:`Step ${Math.min(s.si+1,steps.length)} of ${steps.length}: ${steps[Math.min(s.si,steps.length-1)]}`;(p==="d"?$("dstepw"):sw).hidden=false;
     if(p==="d")$("ddots").innerHTML=steps.map((x,i)=>`<i class="${s.done||i<s.si?"done":i===s.si&&s.run?"now":""}"></i>`).join("")}
   else (p==="d"?$("dstepw"):sw).hidden=true;
-  const byEl=$(p+"by");
-  if(s.by&&!s.done){const [hh,mm]=s.by.split(":").map(Number),d=new Date();d.setHours(hh,mm,0,0);const left=d.getTime()-Date.now();
-    byEl.hidden=false;byEl.className="by"+(left<5*60000?" late":left<10*60000?" warn":"");
-    byEl.textContent=left>0?`Finish by ${clk(d.getTime())}: ${Math.ceil(left/60000)} min left`:`It's past ${clk(d.getTime())}`}
+  const byEl=$(p+"by");let tgt=0,label="",stepMode=false;
+  if(!s.done){
+    const sb=s.stepBy||[];let j=-1;
+    if(s.run&&steps.length&&sb.some(Boolean)){for(let k=Math.min(s.si,steps.length-1);k<steps.length;k++)if(sb[k]){j=k;break}}
+    if(j>=0){stepMode=true;tgt=at(sb[j]);label=j===Math.min(s.si,steps.length-1)?"Done by":`Next: ${steps[j]} by`}
+    else if(s.by){tgt=at(s.by);label="Finish by"}
+  }
+  if(tgt){const left=tgt-Date.now();byEl.hidden=false;
+    byEl.className="by"+(left<=0?" late":stepMode?(left<120000?" warn":""):(left<5*60000?" late":left<10*60000?" warn":""));
+    byEl.textContent=left>0?`${label} ${clk(tgt)}: ${Math.ceil(left/60000)} min left`:`${label} ${clk(tgt)}: running behind, keep going!`}
   else byEl.hidden=true;
   $(p+"ax0").textContent=s.t0?clk(s.t0):"";$(p+"ax1").textContent=s.t0?(s.done?"Ended ":"Now ")+clk(now):"";
   let on=0,off=0,long=0;for(const g of s.segs){const d=(g.e||now)-g.s;if(g.on){on+=d;long=Math.max(long,d)}else off+=d}
@@ -226,17 +262,20 @@ $("reds").onclick=e=>{const b=e.target.closest("button");if(!b)return;S.red=+b.d
 let editing=-1;
 function drawTypes(){
   const el=$("types");el.innerHTML="";
-  S.types.forEach((t,i)=>{const b=document.createElement("button");b.className="sm";b.textContent=t.name+(t.steps.length?` (${t.steps.length} steps)`:"");b.setAttribute("aria-pressed",i===S.cur);
-    b.onclick=()=>{if(st.run)return;S.cur=i;save();drawTypes();drawDisplay();publish()};el.appendChild(b)});
+  allTypes().forEach(t=>{const b=document.createElement("button");b.className="sm";b.textContent=t.name+(t.steps.length?` (${t.steps.length} step${t.steps.length===1?"":"s"})`:"");b.setAttribute("aria-pressed",t===T());
+    b.onclick=()=>{if(st.run)return;S.curName=t.name;save();$("ed").hidden=true;drawTypes();drawDisplay();publish()};el.appendChild(b)});
+  const bi=!!T().builtin;$("edit").disabled=bi;$("edit").textContent=bi?"Built in":"Edit this one";
 }
 function openEd(i){editing=i;const t=i>=0?S.types[i]:{name:"",steps:[],by:""};
-  $("eName").value=t.name;$("eSteps").value=t.steps.join("\n");$("eBy").value=t.by||"";$("eDel").hidden=i<0||S.types.length<2;$("ed").hidden=false;$("eName").focus()}
-$("edit").onclick=()=>openEd(S.cur);$("add").onclick=()=>openEd(-1);
+  $("eName").value=t.name;$("eSteps").value=t.steps.map(showStep).join("\n");$("eBy").value=t.by||"";$("eDel").hidden=i<0;$("ed").hidden=false;$("eName").focus()}
+$("edit").onclick=()=>{const i=S.types.indexOf(T());if(i>=0)openEd(i)};$("add").onclick=()=>openEd(-1);
 $("eCancel").onclick=()=>{$("ed").hidden=true};
-$("eDel").onclick=()=>{if(editing<0||S.types.length<2)return;S.types.splice(editing,1);S.cur=0;save();$("ed").hidden=true;drawTypes();drawDisplay();publish()};
+$("eDel").onclick=()=>{if(editing<0)return;S.types.splice(editing,1);S.curName=PRESETS[0].name;save();$("ed").hidden=true;drawTypes();drawDisplay();publish()};
 $("ed").onsubmit=e=>{e.preventDefault();
-  const t={name:$("eName").value.trim().slice(0,30)||"Focus time",steps:$("eSteps").value.split("\n").map(x=>x.trim().slice(0,40)).filter(Boolean).slice(0,12),by:$("eBy").value||""};
-  if(editing<0){S.types.push(t);S.cur=S.types.length-1}else S.types[editing]=t;
+  let name=$("eName").value.trim().slice(0,30)||"Focus time";
+  if(allTypes().some((t,k)=>t.name.toLowerCase()===name.toLowerCase()&&t!==S.types[editing]))name+=" (mine)";
+  const t={name,steps:$("eSteps").value.split("\n").map(x=>x.trim()).filter(Boolean).slice(0,12).map(parseStep),by:$("eBy").value||""};
+  if(editing<0)S.types.push(t);else S.types[editing]=t;S.curName=t.name;
   save();$("ed").hidden=true;drawTypes();drawDisplay();publish()};
 drawTypes();
 const sndLabel=()=>{$("snd").setAttribute("aria-pressed",S.sound);$("snd").textContent=S.sound?"Chime at red":"Silent"};
@@ -251,7 +290,7 @@ const audio=()=>{try{ac=ac||new (window.AudioContext||window.webkitAudioContext)
 document.addEventListener("pointerdown",audio,{once:true});
 
 function drawDisplay(){
-  const now=st.done?st.tEnd:Date.now(),view=st.run||st.done?st:Object.assign({},st,{steps:T().steps,si:0,by:T().by}),r=render(view,now,S.red,"d");
+  const now=st.done?st.tEnd:Date.now(),view=st.run||st.done?st:Object.assign({},st,{steps:T().steps.map(x=>x.t),stepBy:T().steps.map(x=>x.by),si:0,by:T().by}),r=render(view,now,S.red,"d");
   $("sOn").textContent=mmss(r.on);$("sOff").textContent=mmss(r.off);$("sLong").textContent=mmss(r.long);$("sBack").textContent=st.back;
   const big=$("big");
   if(st.done){big.className="big go";big.textContent="New session"}
@@ -263,13 +302,13 @@ function drawDisplay(){
   $("next").hidden=!(st.run&&st.steps.length);$("next").textContent=st.si>=st.steps.length-1?"Last step done!":"Next step";
 }
 function payload(){
-  return {t:"state",st:{run:st.run,done:st.done,t0:st.t0,tEnd:st.tEnd,offAt:st.offAt,back:st.back,segs:st.segs.slice(-200).map(g=>[g.on?1:0,g.s,g.e||0]),red:S.red,task:(st.run||st.done?st.name:T().name).slice(0,40),steps:st.steps.slice(0,20),si:st.si,stepAt:st.stepAt.slice(0,20),by:st.by,now:Date.now()}};
+  return {t:"state",st:{run:st.run,done:st.done,t0:st.t0,tEnd:st.tEnd,offAt:st.offAt,back:st.back,segs:st.segs.slice(-200).map(g=>[g.on?1:0,g.s,g.e||0]),red:S.red,task:(st.run||st.done?st.name:T().name).slice(0,40),steps:st.steps.slice(0,20),stepBy:st.stepBy.slice(0,20),si:st.si,stepAt:st.stepAt.slice(0,20),by:st.by,now:Date.now()}};
 }
 function publish(){if(mode!=="display")return;const p=payload();for(const c of conns){try{c.open&&c.send(p)}catch(e){}}}
 function start(){
   audio();
   try{navigator.wakeLock&&navigator.wakeLock.request("screen").then(l=>lock=l).catch(()=>{})}catch(e){}
-  const now=Date.now(),t=T();st={run:true,done:false,t0:now,tEnd:0,segs:[{on:true,s:now}],offAt:0,back:0,name:t.name,steps:t.steps.slice(),si:0,stepAt:[],by:t.by||""};chimed=false;
+  const now=Date.now(),t=T();st={run:true,done:false,t0:now,tEnd:0,segs:[{on:true,s:now}],offAt:0,back:0,name:t.name,steps:t.steps.map(x=>x.t),stepBy:t.steps.map(x=>x.by),si:0,stepAt:[],by:t.by||""};chimed=false;
   drawDisplay();publish();
 }
 function setOn(on){
@@ -304,7 +343,7 @@ $("rend").onclick=()=>send("end");$("rnext").onclick=()=>send("next");
 
 function readState(x){
   if(!x||!Array.isArray(x.segs))return;
-  rs={run:!!x.run,done:!!x.done,t0:+x.t0||0,tEnd:+x.tEnd||0,offAt:+x.offAt||0,back:+x.back||0,red:+x.red||2,task:String(x.task||""),steps:Array.isArray(x.steps)?x.steps.slice(0,20).map(v=>String(v).slice(0,40)):[],si:+x.si||0,stepAt:Array.isArray(x.stepAt)?x.stepAt.slice(0,20).map(Number):[],by:/^\d{2}:\d{2}$/.test(x.by||"")?x.by:"",
+  rs={run:!!x.run,done:!!x.done,t0:+x.t0||0,tEnd:+x.tEnd||0,offAt:+x.offAt||0,back:+x.back||0,red:+x.red||2,task:String(x.task||""),steps:Array.isArray(x.steps)?x.steps.slice(0,20).map(v=>String(v).slice(0,40)):[],stepBy:Array.isArray(x.stepBy)?x.stepBy.slice(0,20).map(v=>/^\??\d{1,2}:\d{2}$/.test(v)?v:""):[],si:+x.si||0,stepAt:Array.isArray(x.stepAt)?x.stepAt.slice(0,20).map(Number):[],by:/^\??\d{1,2}:\d{2}$/.test(x.by||"")?x.by:"",
     segs:x.segs.slice(-200).map(g=>({on:!!g[0],s:+g[1]||0,e:+g[2]||0}))};
   rSender=+x.now||Date.now();rRecv=Date.now();
 }
@@ -312,7 +351,7 @@ function drawRemote(){
   const ok=!!(rs&&link&&link.open&&Date.now()-rRecv<15000),c=$("conn");
   c.className="conn"+(ok?" ok":"");c.lastElementChild.textContent=ok?"Connected to L's screen":!RCODE?"Enter the pairing code from L's screen.":rStatus;
   $("rnote").hidden=ok;
-  const s=rs||{run:false,done:false,t0:0,segs:[],back:0,red:2,task:"",steps:[],si:0,stepAt:[],by:""};
+  const s=rs||{run:false,done:false,t0:0,segs:[],back:0,red:2,task:"",steps:[],stepBy:[],si:0,stepAt:[],by:""};
   const now=s.done?s.tEnd:rs?rSender+(Date.now()-rRecv):Date.now();
   $("rtask").textContent=s.task?"L's screen: "+s.task:"L's screen";
   const r=render(s,now,s.red||2,"r"),b=$("rbig");
